@@ -56,12 +56,6 @@ class SnakeEnv:
         gy = head_y // self.BLOCK_SIZE
         head_channel[gy, gx] = 1.0
 
-        # Food
-        fx, fy = self.food
-        gx = fx // self.BLOCK_SIZE
-        gy = fy // self.BLOCK_SIZE
-        food_channel[gy, gx] = 1.0
-
         # Direction (encoded only at head position)
         if self.snake_dir == (0, -1): # up
             direction_channel[gy, gx] = 0.25
@@ -71,6 +65,10 @@ class SnakeEnv:
             direction_channel[gy, gx] = 0.75
         elif self.snake_dir == (1, 0): # right
             direction_channel[gy, gx] = 1.0
+
+        # Food
+        fx, fy = self.food
+        food_channel[fy // self.BLOCK_SIZE, fx // self.BLOCK_SIZE] = 1.0
 
         # Stack channels into a single observation tensor
         obs = np.stack([body_channel, head_channel, food_channel, direction_channel], axis=0)  # shape: (4, H, W)
