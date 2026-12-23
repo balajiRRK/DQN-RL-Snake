@@ -100,7 +100,7 @@ def train(model_path=None):
 
     env = SnakeEnv()
     grid_h, grid_w = env.grid_height, env.grid_width
-    n_actions = 4  # right, left, up, down
+    n_actions = 3  # turn left, straight, turn right
 
     policy_net = DQN(grid_h, grid_w, n_actions).to(device)
     target_net = DQN(grid_h, grid_w, n_actions).to(device)
@@ -345,7 +345,7 @@ def train(model_path=None):
 def test(model_path, episodes=50, render_every=1):
     env = SnakeEnv()
     grid_h, grid_w = env.grid_height, env.grid_width
-    n_actions = 4  # right, left, up, down
+    n_actions = 3  # turn left, straight, turn right
     
     policy_net = DQN(grid_h, grid_w, n_actions).to(device)
     policy_net.load_state_dict(torch.load(model_path, map_location=device))

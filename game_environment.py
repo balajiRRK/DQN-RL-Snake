@@ -78,12 +78,12 @@ class SnakeEnv:
 
         reward = 0.0
 
-        directions = [(1, 0), (-1, 0), (0, -1), (0, 1)]
-        proposed_dir = directions[action]
-
-        # prevent going opposite direction in one move
-        if (proposed_dir[0] * -1, proposed_dir[1] * -1) != self.snake_dir:
-            self.snake_dir = proposed_dir
+        dx, dy = self.snake_dir 
+        if action == 0: # turn left
+            self.snake_dir = (dy, -dx)
+        elif action == 2:
+            self.snake_dir = (-dy, dx)
+        # else action == 1: # go straight, no change
 
         (dx, dy) = self.snake_dir
         old_x, old_y = self.snake_body[0]
