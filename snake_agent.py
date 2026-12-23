@@ -70,7 +70,7 @@ class ReplayMemory:
         self.buffer.append(transition)
         
         # Keep positive rewards in separate buffer
-        if reward > 3:  # Food reward is +10 and lets say -0.5 from 50 steps and -5 from death so 4.5, so this catches food-eating experiences
+        if reward > 0.5:
             self.positive_buffer.append(transition)
     
     def sample(self, batch_size):
@@ -189,6 +189,19 @@ def train(model_path=None):
                 
                 # Step through environment
                 next_obs, reward, done = env.step(action)
+
+                # cycle detection:
+                if reward > 0: 
+                    steps_since_last_fruit = 0
+                else:
+                    steps_since_last_fruit += 1
+                
+                # update reward before ending episode
+                if steps_since_last_fruit > 100 and not done:
+                    print(f"Episode {episode} ended due to snake not eating fruit for {steps_since_last_fruit} steps.")
+                    reward = -1.0
+                    done = True
+                
                 memory.push((obs, action, reward, next_obs, done))
                 obs = next_obs
                 total_reward += reward
@@ -230,15 +243,6 @@ def train(model_path=None):
 
                     # visualization
                     episode_losses.append(loss.item())
-
-                    if reward > 0:
-                        steps_since_last_fruit = 0
-                    else:
-                        steps_since_last_fruit += 1
-
-                    if steps_since_last_fruit > 100:
-                        print(f"Episode {episode} ended due to performing {steps_since_last_fruit} steps without touching food")
-                        done = True
                 
             score = env.snake_size - env.STARTING_SIZE
 
