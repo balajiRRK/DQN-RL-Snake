@@ -35,6 +35,17 @@ RENDER_EVERY = 50
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"Using device: {device}\n")
 
+def save_video(filename, frames, fps=15):
+    if not frames:
+        print(f"Skipping {filename}: no frames captured.")
+        return
+    try:
+        imageio.mimwrite(filename, frames, fps=fps, codec="libx264", quality=8)
+        print(f"Saved {filename} ({len(frames)} frames).")
+    except Exception as exc:
+        print(f"Could not save {filename}: {exc}")
+        print("Install the MP4 backend with: py -3.12 -m pip install imageio-ffmpeg")
+
 # CNN
 class DQN(nn.Module):
     def __init__(self, grid_h, grid_w, n_actions):
@@ -339,7 +350,7 @@ def train(model_path=None):
             if render and score > best_rendered_score:
                 best_rendered_score = score
                 print(f"New best video score {best_rendered_score} at episode {episode}. Saving video...")
-                imageio.mimwrite(video_filename, frames, fps=15, codec='libx264', quality=8)
+                save_video(video_filename, frames)
             
             if score > best_score: # best total score among all episodes
                 best_score = score
@@ -468,7 +479,7 @@ def test(model_path, episodes=50, render_every=1):
         if render and score > best_rendered_score:
             best_rendered_score = score
             print(f"New best score {best_rendered_score} at episode {episode}. Saving video...")
-            imageio.mimwrite(video_filename, frames, fps=15, codec='libx264', quality=8)
+            save_video(video_filename, frames)
 
 if __name__ == "__main__":
 
