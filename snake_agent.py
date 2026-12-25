@@ -211,6 +211,7 @@ def train(model_path=None):
     env_steps = 0
     last_log_time = time.time()
     last_log_steps = 0
+    render_time = 0.0
 
     if model_path is not None:
         print(f"Loading model from file: {model_path}")
@@ -266,6 +267,7 @@ def train(model_path=None):
                 check_window_events()
 
                 if render:
+                    tO = time.time()
                     pygame.event.pump()
                     env.window.fill("black")
                     env.draw_snake()
@@ -277,6 +279,8 @@ def train(model_path=None):
                     frame = pygame.surfarray.array3d(env.window)
                     frame = frame.transpose([1, 0, 2]) # transpose (Width, Height, Channel) to (Height, Width, Channel)
                     frames.append(frame) 
+
+                    render_time += time.time() - tO
 
                 # choose between random action and policy net action
                 if random.random() < epsilon:
@@ -369,16 +373,18 @@ def train(model_path=None):
                 print(f"Average score from episodes {episode - LOG_INTERVAL}-{episode}: {avg_recent_score:.2f}")
 
                 now = time.time()
-                sps = (env_steps - last_log_steps) / (now - last_log_time)
-                last_log_time, last_log_steps = now, env_steps
+                sps = (env_steps - last_log_steps) / (now - last_log_time - render_time)
+                last_log_time, last_log_steps, render_time = now, env_steps, 0.0
                 print(f"Env steps/s: {sps:.0f}")
 
             # NOTE: only saves best score episode AMONG the few ones recorded...
             if render and score > best_rendered_score:
                 best_rendered_score = score
                 print(f"New best video score {best_rendered_score} at episode {episode}. Saving video...")
+                tO = time.time()
                 save_video(video_filename, frames)
-            
+                render_time += time.time() - tO
+
             if score > best_score: # best total score among all episodes
                 best_score = score
                 print(f"New best overall score: {best_score}")
