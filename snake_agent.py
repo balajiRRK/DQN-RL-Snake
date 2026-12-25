@@ -5,7 +5,6 @@ import torch.optim as optim
 import numpy as np
 import random
 import pygame
-from collections import deque
 from game_environment import SnakeEnv
 import imageio
 import matplotlib.pyplot as plt
@@ -17,11 +16,19 @@ LR = 1e-4
 BATCH_SIZE = 32
 MEMORY_SIZE = 50000
 EPSILON_START = 1.0
-EPSILON_DECAY = 0.99975
+EPSILON_DECAY = 0.9995
 EPSILON_END = 0.01
-TARGET_UPDATE_FREQ = 100
+TARGET_UPDATE_STEPS = 1000
 EPISODES = 20000
-        
+
+# Replay settings
+USE_PER = True            # False = plain uniform replay, True = prioritized experience replay
+MIN_REPLAY = 1000         # don't start training until the buffer has this many samples
+PER_ALPHA = 0.6           # how strongly to prioritize surprising transitions
+PER_BETA_START = 0.4      # importance-sampling correction at the start...
+PER_BETA_STEPS = 500_000  # ...rising linearly to 1.0 over this many training steps
+PER_EPS = 1e-3            # keeps every priority above zero
+
 LOG_INTERVAL = 100
 RENDER_EVERY = 50
 
@@ -60,37 +67,86 @@ class DQN(nn.Module):
         x = self.conv(x)   # -> (batch, 64, grid_h, grid_w)
         return self.fc(x)  # -> (batch, n_actions)
 
-class ReplayMemory:
-    def __init__(self, capacity):
-        self.buffer = deque(maxlen=capacity)
-        self.positive_buffer = deque(maxlen=15000) # Store good experiences longer
-        
+class UniformReplay:
+    # Fixed-size ring buffer in numpy arrays. Uniform sampling, O(1) indexing.
+    def __init__(self, capacity, obs_shape):
+        self.capacity = capacity
+        self.obs      = np.zeros((capacity, *obs_shape), dtype=np.float16)
+        self.next_obs = np.zeros((capacity, *obs_shape), dtype=np.float16)
+        self.actions  = np.zeros(capacity, dtype=np.int64)
+        self.rewards  = np.zeros(capacity, dtype=np.float32)
+        self.dones    = np.zeros(capacity, dtype=np.float32)
+        self.pos = 0     # next slot to write (wraps around, overwriting the oldest)
+        self.size = 0    # how many slots are filled
+
     def push(self, transition):
-        state, action, reward, next_state, done = transition
-        self.buffer.append(transition)
-        
-        # Keep positive rewards in separate buffer
-        if reward > 0.5:
-            self.positive_buffer.append(transition)
-    
+        obs, action, reward, next_obs, done = transition
+        i = self.pos
+        self.obs[i] = obs
+        self.next_obs[i] = next_obs
+        self.actions[i] = action
+        self.rewards[i] = reward
+        self.dones[i] = float(done)
+        self.pos = (self.pos + 1) % self.capacity
+        self.size = min(self.size + 1, self.capacity)
+
+    def _gather(self, idx):
+        return (self.obs[idx].astype(np.float32),
+                self.actions[idx],
+                self.rewards[idx],
+                self.next_obs[idx].astype(np.float32),
+                self.dones[idx])
+
     def sample(self, batch_size):
-        # If we have positive experiences, include more of them in the batch
-        if len(self.positive_buffer) > 0:
-            # Sample 60% from regular buffer, 40% from positive buffer
-            regular_size = int(batch_size * 0.6)
-            positive_size = min(batch_size - regular_size, len(self.positive_buffer))
-            remaining_size = batch_size - positive_size
-            
-            regular_sample = random.sample(self.buffer, min(remaining_size, len(self.buffer)))
-            positive_sample = random.sample(self.positive_buffer, positive_size)
-            
-            return regular_sample + positive_sample
-        else:
-            # Fall back to regular sampling if no positive experiences yet
-            return random.sample(self.buffer, min(batch_size, len(self.buffer)))
-    
+        idx = np.random.randint(0, self.size, size=batch_size)
+        weights = np.ones(batch_size, dtype=np.float32)   # uniform: every weight is 1
+        return (*self._gather(idx), idx, weights)
+
+    def update_priorities(self, idx, td_errors):
+        pass   # uniform replay has no priorities
+
     def __len__(self):
-        return len(self.buffer)
+        return self.size
+
+
+class PrioritizedReplay(UniformReplay):
+    # Proportional PER with importance-sampling weights (Schaul et al., 2016)
+    def __init__(self, capacity, obs_shape, alpha=0.6, beta_start=0.4,
+                 beta_steps=500_000, eps=1e-3):
+        super().__init__(capacity, obs_shape)
+        self.priorities = np.zeros(capacity, dtype=np.float64)
+        self.alpha = alpha
+        self.beta_start = beta_start
+        self.beta_steps = beta_steps
+        self.eps = eps
+        self.max_priority = 1.0
+        self.sample_calls = 0
+
+    def push(self, transition):
+        i = self.pos
+        super().push(transition)
+        # new transitions get the highest priority so each is replayed at least once
+        self.priorities[i] = self.max_priority
+
+    def sample(self, batch_size):
+        prios = self.priorities[:self.size]
+        probs = prios / prios.sum()
+        idx = np.random.choice(self.size, size=batch_size, p=probs)
+
+        # beta rises from beta_start to 1.0
+        frac = min(1.0, self.sample_calls / self.beta_steps)
+        beta = self.beta_start + (1.0 - self.beta_start) * frac
+        self.sample_calls += 1
+
+        # importance-sampling weights: w = (N * P(i)) ** -beta, scaled so max is 1
+        weights = (self.size * probs[idx]) ** (-beta)
+        weights = (weights / weights.max()).astype(np.float32)
+        return (*self._gather(idx), idx, weights)
+
+    def update_priorities(self, idx, td_errors):
+        new_p = (np.abs(td_errors) + self.eps) ** self.alpha
+        self.priorities[idx] = new_p
+        self.max_priority = max(self.max_priority, float(new_p.max()))
     
 def train(model_path=None):
 
@@ -109,7 +165,13 @@ def train(model_path=None):
     target_net.eval()
 
     optimizer = optim.Adam(policy_net.parameters(), lr=LR)
-    memory = ReplayMemory(MEMORY_SIZE)
+    obs_shape = (4, grid_h, grid_w)
+    if USE_PER:
+        memory = PrioritizedReplay(MEMORY_SIZE, obs_shape, alpha=PER_ALPHA,
+                                beta_start=PER_BETA_START,
+                                beta_steps=PER_BETA_STEPS, eps=PER_EPS)
+    else:
+        memory = UniformReplay(MEMORY_SIZE, obs_shape)
 
     best_rendered_score = -float("inf")
     best_score = -float("inf")
@@ -119,13 +181,14 @@ def train(model_path=None):
 
     all_scores = []
     all_losses = []
+    global_step = 0 # counts gradient updates, used for target-network sync
 
     if model_path is not None:
         print(f"Loading model from file: {model_path}")
         checkpoint = torch.load(model_path, map_location=device, weights_only=False) # Don't run with untrusted files
 
         if isinstance(checkpoint, dict) and "policy_net_state" in checkpoint:
-            print("Model weights and additional training details found from file: {model_path}")
+            print(f"Model weights and additional training details found from file: {model_path}")
             policy_net.load_state_dict(checkpoint["policy_net_state"])
             target_net.load_state_dict(checkpoint["target_net_state"])
             optimizer.load_state_dict(checkpoint["optimizer_state"])
@@ -138,8 +201,12 @@ def train(model_path=None):
             start_episode = len(all_scores)
 
             resume_training_points.append(start_episode)
+
+            global_step = checkpoint.get("global_step", 0)
+            if USE_PER:
+                memory.sample_calls = checkpoint.get("per_sample_calls", 0)
         else:
-            print("Only model weights found from file: {model_path}")
+            print(f"Only model weights found from file: {model_path}")
             policy_net.load_state_dict(checkpoint)
             target_net.load_state_dict(checkpoint)
             optimizer = optim.Adam(policy_net.parameters(), lr=LR)
@@ -154,7 +221,7 @@ def train(model_path=None):
         epsilon = EPSILON_START
 
     try: 
-        for episode in range(start_episode, EPISODES + start_episode + 1):
+        for episode in range(start_episode, EPISODES + start_episode):
             obs = env.reset()
             total_reward = 0
             steps_since_last_fruit = 0
@@ -207,39 +274,47 @@ def train(model_path=None):
                 total_reward += reward
 
                 # Train the network
-                if len(memory) >= BATCH_SIZE:
-                    batch = memory.sample(BATCH_SIZE)
-                    obs_batch, action_batch, reward_batch, next_obs_batch, done_batch = zip(*batch)
+                if len(memory) >= MIN_REPLAY:
+                    (obs_np, act_np, rew_np, next_obs_np,
+                    done_np, idx, w_np) = memory.sample(BATCH_SIZE)
 
-                    # Convert to tensors:
-                    obs_batch = torch.tensor(np.stack(obs_batch), dtype=torch.float32, device=device)
-                    action_batch = torch.tensor(action_batch, dtype=torch.int64, device=device).unsqueeze(1)
-                    reward_batch = torch.tensor(reward_batch, dtype=torch.float32, device=device).unsqueeze(1)
-                    next_obs_batch = torch.tensor(np.stack(next_obs_batch), dtype=torch.float32, device=device)
-                    done_batch = torch.tensor(done_batch, dtype=torch.float32, device=device).unsqueeze(1)
+                    obs_batch      = torch.from_numpy(obs_np).to(device)
+                    action_batch   = torch.from_numpy(act_np).unsqueeze(1).to(device)
+                    reward_batch   = torch.from_numpy(rew_np).unsqueeze(1).to(device)
+                    next_obs_batch = torch.from_numpy(next_obs_np).to(device)
+                    done_batch     = torch.from_numpy(done_np).unsqueeze(1).to(device)
+                    weights        = torch.from_numpy(w_np).unsqueeze(1).to(device)
 
                     #1 Forward pass
                     q_values = policy_net(obs_batch).gather(1, action_batch)
                     with torch.no_grad():
-                        # Select best actions using policy_net
-                        best_next_actions = policy_net(next_obs_batch).argmax(1).unsqueeze(1)  # (batch, 1)
-                        
-                        # Evaluate those actions using target_net
+                        # Double DQN: pick the action with policy_net, evaluate it with target_net
+                        best_next_actions = policy_net(next_obs_batch).argmax(1).unsqueeze(1)
                         target_q_values = target_net(next_obs_batch).gather(1, best_next_actions)
-                        
                         target_q = reward_batch + GAMMA * target_q_values * (1 - done_batch)
 
-                    #2 Calculate loss
-                    loss = nn.MSELoss()(q_values, target_q)
+                    #2 Loss: Huber loss (smooth L1) with importance-sampling weights
+                    per_sample_loss = nn.functional.smooth_l1_loss(q_values, target_q, reduction="none")
+                    loss = (weights * per_sample_loss).mean()
 
                     #3 Optimizer zero grad zeros out gradients since gradients can accumulate into next iteration even though they have already been applied 
                     optimizer.zero_grad()
 
                     #4 Backprop
                     loss.backward()
+                    torch.nn.utils.clip_grad_norm_(policy_net.parameters(), 10.0)
 
                     #5 Gradient Descent
                     optimizer.step()
+
+                    # sync target network by step count
+                    global_step += 1
+                    if global_step % TARGET_UPDATE_STEPS == 0:
+                        target_net.load_state_dict(policy_net.state_dict())
+
+                    # Tell the buffer how surprised the network was (no-op for uniform replay)
+                    td_errors = (target_q - q_values).detach().abs().squeeze(1).cpu().numpy()
+                    memory.update_priorities(idx, td_errors)
 
                     # visualization
                     episode_losses.append(loss.item())
@@ -250,10 +325,6 @@ def train(model_path=None):
             avg_loss = np.mean(episode_losses) if episode_losses else 0
             all_losses.append(avg_loss)
             all_scores.append(score)
-
-            # Update target network
-            if episode % TARGET_UPDATE_FREQ == 0:
-                target_net.load_state_dict(policy_net.state_dict())
 
             epsilon = max(EPSILON_END, epsilon * epsilon_decay)
 
@@ -284,11 +355,17 @@ def train(model_path=None):
             "scores": all_scores,
             "losses": all_losses,
             "resume_training_points": resume_training_points,
+            "global_step": global_step,
+            "per_sample_calls": getattr(memory, "sample_calls", 0),
 
         }, checkpoint_save_path) # save model and other info to continue training
 
         # After training complete:
-        window = 50
+        if not all_scores:
+            print("No completed episodes, skipping plots.")
+            return
+        window = max(1, min(50, len(all_scores)))
+
         episodes = np.arange(len(all_scores))
         rolling_scores = np.convolve(all_scores, np.ones(window)/window, mode='valid')
         rolling_losses = np.convolve(all_losses, np.ones(window)/window, mode='valid')
@@ -329,7 +406,7 @@ def train(model_path=None):
         elapsed = time.time() - start_time
         minutes, seconds = divmod(int(elapsed), 60)
         
-        training_info = f"Training Time: {minutes}m {seconds}s | Episodes: {episode - start_episode} | Best Score: {best_score} | Epsilon Decay: {epsilon_decay}"
+        training_info = f"Training Time: {minutes}m {seconds}s | Episodes: {len(all_scores) - start_episode} | Best Score: {best_score} | Epsilon Decay: {epsilon_decay}"
         fig.suptitle(f"Snake AI Training Results - {training_info}", fontsize=12, y=0.98)   
 
         ax1.legend()
