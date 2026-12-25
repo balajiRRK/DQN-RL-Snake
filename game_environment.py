@@ -67,8 +67,9 @@ class SnakeEnv:
             direction_channel[gy, gx] = 1.0
 
         # Food
-        fx, fy = self.food
-        food_channel[fy // self.BLOCK_SIZE, fx // self.BLOCK_SIZE] = 1.0
+        if self.food is not None: # food is None when board is completely full
+            fx, fy = self.food
+            food_channel[fy // self.BLOCK_SIZE, fx // self.BLOCK_SIZE] = 1.0
 
         # Stack channels into a single observation tensor
         obs = np.stack([body_channel, head_channel, food_channel, direction_channel], axis=0)  # shape: (4, H, W)
@@ -76,7 +77,7 @@ class SnakeEnv:
 
     def step(self, action):
 
-        reward = 0.0
+        reward = -0.01
 
         dx, dy = self.snake_dir 
         if action == 0: # turn left
@@ -97,7 +98,7 @@ class SnakeEnv:
             done = True
  
         # check if new head collisions with body before insertion
-        elif new_head in self.snake_body:
+        elif new_head in self.snake_body[:-1]: # check all but last tail segment so that snake can chase tail without dying
             self.snake_alive = False
             reward -= 1
             done = True
@@ -107,7 +108,8 @@ class SnakeEnv:
             if new_head == self.food:
                 self.snake_size += 1
                 reward += 1
-                self.randomize_food()
+                if not self.randomize_food():
+                    done = True
             else:
                 if len(self.snake_body) > self.snake_size:
                     self.snake_body.pop()
@@ -117,10 +119,16 @@ class SnakeEnv:
         return obs, reward, done
 
     def randomize_food(self):
-        self.food = (random.randrange(0, self.SCREEN_WIDTH, self.BLOCK_SIZE), random.randrange(0, self.SCREEN_HEIGHT, self.BLOCK_SIZE))
-
-        while self.food in self.snake_body:
-            self.food = (random.randrange(0, self.SCREEN_WIDTH, self.BLOCK_SIZE), random.randrange(0, self.SCREEN_HEIGHT, self.BLOCK_SIZE))
+        occupied = set(self.snake_body)
+        free = [(x, y)
+                for x in range(0, self.SCREEN_WIDTH, self.BLOCK_SIZE)
+                for y in range(0, self.SCREEN_HEIGHT, self.BLOCK_SIZE)
+                if (x, y) not in occupied]
+        if not free:            # board completely full
+            self.food = None
+            return False
+        self.food = random.choice(free)
+        return True
 
     def draw_snake(self):
         for i, segment in enumerate(self.snake_body):
@@ -136,6 +144,9 @@ class SnakeEnv:
             pygame.draw.rect(self.window, color, rect)
 
     def draw_food(self):
+        if self.food is None:
+            return
+
         x, y = self.food
         rect = pygame.Rect(x, y, self.BLOCK_SIZE, self.BLOCK_SIZE)
         
@@ -153,7 +164,7 @@ class SnakeEnv:
             self.snake_alive = False
 
         # check if new head collisions with body before insertion
-        if new_head in self.snake_body:
+        if new_head in self.snake_body[:-1]: # check all but last tail segment so that snake can chase tail without dying
             self.snake_alive = False
 
         self.snake_body.insert(0, new_head)
@@ -161,7 +172,8 @@ class SnakeEnv:
         # eats fruit
         if new_head == self.food:
             self.snake_size += 1
-            self.randomize_food()
+            if not self.randomize_food():
+                self.snake_alive = False
  
         if len(self.snake_body) > self.snake_size:
             self.snake_body.pop()

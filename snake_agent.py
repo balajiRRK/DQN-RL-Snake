@@ -12,13 +12,14 @@ import time
 
 # Hyperparameters
 GAMMA = 0.99
-LR = 1e-4
-BATCH_SIZE = 32
+LR = 2.5e-4
+BATCH_SIZE = 64
+TRAIN_EVERY = 4 # one gradient update per 4 env
 MEMORY_SIZE = 50000
 EPSILON_START = 1.0
 EPSILON_DECAY = 0.9995
 EPSILON_END = 0.01
-TARGET_UPDATE_STEPS = 1000
+TARGET_UPDATE_STEPS = 250
 EPISODES = 20000
 
 # Replay settings
@@ -26,7 +27,7 @@ USE_PER = True            # False = plain uniform replay, True = prioritized exp
 MIN_REPLAY = 1000         # don't start training until the buffer has this many samples
 PER_ALPHA = 0.6           # how strongly to prioritize surprising transitions
 PER_BETA_START = 0.4      # importance-sampling correction at the start...
-PER_BETA_STEPS = 500_000  # ...rising linearly to 1.0 over this many training steps
+PER_BETA_STEPS = 125_000  # ...rising linearly to 1.0 over this many training steps
 PER_EPS = 1e-3            # keeps every priority above zero
 
 LOG_INTERVAL = 100
@@ -54,23 +55,21 @@ class DQN(nn.Module):
         # Our observation is now 4 channels (body, head, food, direction).
         # So Conv2d must expect in_channels=4.
         self.conv = nn.Sequential(
-            nn.Conv2d(in_channels=4, out_channels=16, kernel_size=3, padding=1),  # -> (16, grid_h, grid_w)
+            nn.Conv2d(in_channels=4, out_channels=32, kernel_size=3, padding=1),
             nn.ReLU(),
-            nn.Conv2d(16, 32, kernel_size=3, padding=1),                            # -> (32, grid_h, grid_w)
+            nn.Conv2d(32, 64, kernel_size=3, padding=1),
             nn.ReLU(),
-            nn.Conv2d(32, 32, kernel_size=3, padding=1),                            # -> (32, grid_h, grid_w)
+            nn.Conv2d(64, 64, kernel_size=3, padding=1),
             nn.ReLU()
         )
         
-        # AFTER these three conv layers (with padding=1), the spatial dimensions remain (grid_h × grid_w).
-        # Therefore the flattened size is:
-        conv_output_size = 32 * grid_h * grid_w
+        conv_output_size = 64 *  grid_h * grid_w
 
         self.fc = nn.Sequential(
-            nn.Flatten(),                      # Flattens (batch, 32, grid_h, grid_w) -> (batch, 32*grid_h*grid_w)
-            nn.Linear(conv_output_size, 256),  # Now uses the *actual* conv_output_size, not a hard-coded 25600
+            nn.Flatten(),
+            nn.Linear(conv_output_size, 256),
             nn.ReLU(),
-            nn.Linear(256, n_actions)          # One Q-value per action
+            nn.Linear(256, n_actions) # One Q-value per action
         )
 
     def forward(self, x):
@@ -158,7 +157,23 @@ class PrioritizedReplay(UniformReplay):
         new_p = (np.abs(td_errors) + self.eps) ** self.alpha
         self.priorities[idx] = new_p
         self.max_priority = max(self.max_priority, float(new_p.max()))
-    
+
+def check_window_events():
+    # services the OS message queue (prevents "Not Responding") and lets the X button stop training
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT:
+            raise KeyboardInterrupt
+
+def rolling_mean(values, window):
+    # trailing rolling mean that ignores NaNs (NaN = "no update happened that episode")
+    arr = np.asarray(values, dtype=np.float64)
+    out = np.full(len(arr), np.nan)
+    for i in range(window - 1, len(arr)):
+        w = arr[i - window + 1:i + 1]
+        if not np.all(np.isnan(w)):
+            out[i] = np.nanmean(w)
+    return out
+
 def train(model_path=None):
 
     start_time = time.time()
@@ -193,6 +208,9 @@ def train(model_path=None):
     all_scores = []
     all_losses = []
     global_step = 0 # counts gradient updates, used for target-network sync
+    env_steps = 0
+    last_log_time = time.time()
+    last_log_steps = 0
 
     if model_path is not None:
         print(f"Loading model from file: {model_path}")
@@ -203,6 +221,8 @@ def train(model_path=None):
             policy_net.load_state_dict(checkpoint["policy_net_state"])
             target_net.load_state_dict(checkpoint["target_net_state"])
             optimizer.load_state_dict(checkpoint["optimizer_state"])
+            for g in optimizer.param_groups:
+                g["lr"] = LR
             epsilon = 0.2
             epsilon_decay = 0.998
             
@@ -243,6 +263,7 @@ def train(model_path=None):
             episode_losses = []
 
             while not done:
+                check_window_events()
 
                 if render:
                     pygame.event.pump()
@@ -275,7 +296,7 @@ def train(model_path=None):
                     steps_since_last_fruit += 1
                 
                 # update reward before ending episode
-                if steps_since_last_fruit > 100 and not done:
+                if steps_since_last_fruit > 100 * len(env.snake_body) and not done:
                     print(f"Episode {episode} ended due to snake not eating fruit for {steps_since_last_fruit} steps.")
                     reward = -1.0
                     done = True
@@ -283,9 +304,10 @@ def train(model_path=None):
                 memory.push((obs, action, reward, next_obs, done))
                 obs = next_obs
                 total_reward += reward
+                env_steps += 1
 
                 # Train the network
-                if len(memory) >= MIN_REPLAY:
+                if len(memory) >= MIN_REPLAY and env_steps % TRAIN_EVERY == 0:
                     (obs_np, act_np, rew_np, next_obs_np,
                     done_np, idx, w_np) = memory.sample(BATCH_SIZE)
 
@@ -333,7 +355,7 @@ def train(model_path=None):
             score = env.snake_size - env.STARTING_SIZE
 
             # visualization
-            avg_loss = np.mean(episode_losses) if episode_losses else 0
+            avg_loss = np.mean(episode_losses) if episode_losses else float("nan")
             all_losses.append(avg_loss)
             all_scores.append(score)
 
@@ -345,6 +367,11 @@ def train(model_path=None):
                 recent_scores = all_scores[-LOG_INTERVAL:] if len(all_scores) >= LOG_INTERVAL else all_scores
                 avg_recent_score = np.mean(recent_scores)
                 print(f"Average score from episodes {episode - LOG_INTERVAL}-{episode}: {avg_recent_score:.2f}")
+
+                now = time.time()
+                sps = (env_steps - last_log_steps) / (now - last_log_time)
+                last_log_time, last_log_steps = now, env_steps
+                print(f"Env steps/s: {sps:.0f}")
 
             # NOTE: only saves best score episode AMONG the few ones recorded...
             if render and score > best_rendered_score:
@@ -379,7 +406,7 @@ def train(model_path=None):
 
         episodes = np.arange(len(all_scores))
         rolling_scores = np.convolve(all_scores, np.ones(window)/window, mode='valid')
-        rolling_losses = np.convolve(all_losses, np.ones(window)/window, mode='valid')
+        rolling_losses = rolling_mean(all_losses, window)
 
         fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 8))
 
@@ -451,7 +478,7 @@ def test(model_path, episodes=50, render_every=1):
         render = episode % render_every == 0
  
         while not done:
-            pygame.event.pump()
+            check_window_events()
             env.window.fill('black')
             env.draw_snake()
             env.draw_food()
