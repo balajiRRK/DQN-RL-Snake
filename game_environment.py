@@ -19,6 +19,9 @@ class SnakeEnv:
         self.window = pygame.display.set_mode((self.SCREEN_WIDTH, self.SCREEN_HEIGHT))
         self.font = pygame.font.SysFont('Arial', 15, bold=False)
         self.clock = pygame.time.Clock()
+        H, W = self.grid_height, self.grid_width
+        self._wall = np.pad(np.zeros((H, W), np.float32),
+                            ((H-1, H-1), (W-1, W-1)), constant_values=1.0)
         self.reset()
 
     def reset(self):
@@ -33,47 +36,30 @@ class SnakeEnv:
 
         return self.get_observation()
 
-    # creating obs by using 4 separate channels (2D arrays) for each info type instead of one 2D array with different numbers corresponding to different
-    # info types since that would require the NN to learn the differences on its own
     def get_observation(self):
-        grid_h, grid_w = self.grid_height, self.grid_width
+        H, W, B = self.grid_height, self.grid_width, self.BLOCK_SIZE
+        body = np.zeros((H, W), np.float32)
+        food = np.zeros((H, W), np.float32)
 
-        # Create 4 channels: body, head, food, direction
-        body_channel = np.zeros((grid_h, grid_w), dtype=np.float32)
-        head_channel = np.zeros((grid_h, grid_w), dtype=np.float32)
-        food_channel = np.zeros((grid_h, grid_w), dtype=np.float32)
-        direction_channel = np.zeros((grid_h, grid_w), dtype=np.float32)
+        n = len(self.snake_body)
+        for i, (x, y) in enumerate(self.snake_body[1:], start=1):
+            body[y // B, x // B] = (n - i) / n          # age: tail ≈ 0, neck ≈ 1
+        if self.food is not None:
+            food[self.food[1] // B, self.food[0] // B] = 1.0
 
-        # Body (excluding head)
-        for (x, y) in self.snake_body[1:]:
-            gx = x // self.BLOCK_SIZE
-            gy = y // self.BLOCK_SIZE
-            body_channel[gy, gx] = 1.0
+        hx, hy = self.snake_body[0][0] // B, self.snake_body[0][1] // B
 
-        # Head
-        head_x, head_y = self.snake_body[0]
-        gx = head_x // self.BLOCK_SIZE
-        gy = head_y // self.BLOCK_SIZE
-        head_channel[gy, gx] = 1.0
+        # pad so the head sits exactly at the centre of a (2H-1, 2W-1) canvas
+        pad = ((H - 1, H - 1), (W - 1, W - 1))
+        body = np.pad(body, pad)
+        food = np.pad(food, pad)
 
-        # Direction (encoded only at head position)
-        if self.snake_dir == (0, -1): # up
-            direction_channel[gy, gx] = 0.25
-        elif self.snake_dir == (0, 1): # down
-            direction_channel[gy, gx] = 0.5
-        elif self.snake_dir == (-1, 0): # left
-            direction_channel[gy, gx] = 0.75
-        elif self.snake_dir == (1, 0): # right
-            direction_channel[gy, gx] = 1.0
+        sl = (slice(hy, hy + 2 * H - 1), slice(hx, hx + 2 * W - 1))
+        obs = np.stack([body[sl], food[sl], self._wall[sl]])   # (3, 39, 39), head at centre
 
-        # Food
-        if self.food is not None: # food is None when board is completely full
-            fx, fy = self.food
-            food_channel[fy // self.BLOCK_SIZE, fx // self.BLOCK_SIZE] = 1.0
-
-        # Stack channels into a single observation tensor
-        obs = np.stack([body_channel, head_channel, food_channel, direction_channel], axis=0)  # shape: (4, H, W)
-        return obs
+        # rotate so the snake's heading points up
+        k = {(0, -1): 0, (1, 0): 1, (0, 1): 2, (-1, 0): 3}[self.snake_dir]
+        return np.ascontiguousarray(np.rot90(obs, k, axes=(1, 2)))
 
     def step(self, action):
 

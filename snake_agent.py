@@ -51,19 +51,20 @@ def save_video(filename, frames, fps=15):
 class DQN(nn.Module):
     def __init__(self, grid_h, grid_w, n_actions):
         super().__init__()
+
+        obs_shape = (3, 2*grid_h - 1, 2*grid_w - 1)
         
-        # Our observation is now 4 channels (body, head, food, direction).
-        # So Conv2d must expect in_channels=4.
+        # Our observation is now 3 channels (body, food, wall).
+        # So Conv2d must expect in_channels=3.
         self.conv = nn.Sequential(
-            nn.Conv2d(in_channels=4, out_channels=32, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.Conv2d(32, 64, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.Conv2d(64, 64, kernel_size=3, padding=1),
-            nn.ReLU()
-        )
+            nn.Conv2d(in_channels=3, out_channels=32, kernel_size=3, padding=1), nn.ReLU(),
+            nn.Conv2d(32, 64, 3, stride=2, padding=1), nn.ReLU(), # 39 -> 20
+            nn.Conv2d(64, 64, 3, stride=2, padding=1), nn.ReLU(), # 20 -> 10
+            nn.Conv2d(64, 64, 3, padding=1), nn.ReLU()
+        ) 
         
-        conv_output_size = 64 *  grid_h * grid_w
+        with torch.no_grad():
+            conv_output_size = self.conv(torch.zeros(1, *obs_shape)).flatten(1).shape[1]
 
         self.fc = nn.Sequential(
             nn.Flatten(),
@@ -73,27 +74,26 @@ class DQN(nn.Module):
         )
 
     def forward(self, x):
-        # Expect x of shape (batch, 4, grid_h, grid_w)
-        x = self.conv(x)   # -> (batch, 64, grid_h, grid_w)
+        # Expect x of shape (batch, 3, 39, 39)
+        x = self.conv(x)   # -> (batch, 64, 10, 10)
         return self.fc(x)  # -> (batch, n_actions)
 
 class UniformReplay:
-    # Fixed-size ring buffer in numpy arrays. Uniform sampling, O(1) indexing.
     def __init__(self, capacity, obs_shape):
         self.capacity = capacity
-        self.obs      = np.zeros((capacity, *obs_shape), dtype=np.float16)
-        self.next_obs = np.zeros((capacity, *obs_shape), dtype=np.float16)
+        self.obs      = np.zeros((capacity, *obs_shape), dtype=np.uint8)
+        self.next_obs = np.zeros((capacity, *obs_shape), dtype=np.uint8)
         self.actions  = np.zeros(capacity, dtype=np.int64)
         self.rewards  = np.zeros(capacity, dtype=np.float32)
         self.dones    = np.zeros(capacity, dtype=np.float32)
-        self.pos = 0     # next slot to write (wraps around, overwriting the oldest)
-        self.size = 0    # how many slots are filled
+        self.pos = 0
+        self.size = 0
 
     def push(self, transition):
         obs, action, reward, next_obs, done = transition
         i = self.pos
-        self.obs[i] = obs
-        self.next_obs[i] = next_obs
+        self.obs[i]      = np.round(obs * 255).astype(np.uint8)
+        self.next_obs[i] = np.round(next_obs * 255).astype(np.uint8)
         self.actions[i] = action
         self.rewards[i] = reward
         self.dones[i] = float(done)
@@ -101,10 +101,10 @@ class UniformReplay:
         self.size = min(self.size + 1, self.capacity)
 
     def _gather(self, idx):
-        return (self.obs[idx].astype(np.float32),
+        return (self.obs[idx].astype(np.float32) / 255.0,
                 self.actions[idx],
                 self.rewards[idx],
-                self.next_obs[idx].astype(np.float32),
+                self.next_obs[idx].astype(np.float32) / 255.0,
                 self.dones[idx])
 
     def sample(self, batch_size):
@@ -191,7 +191,7 @@ def train(model_path=None):
     target_net.eval()
 
     optimizer = optim.Adam(policy_net.parameters(), lr=LR)
-    obs_shape = (4, grid_h, grid_w)
+    obs_shape = (3, 2*grid_h - 1, 2*grid_w - 1)
     if USE_PER:
         memory = PrioritizedReplay(MEMORY_SIZE, obs_shape, alpha=PER_ALPHA,
                                 beta_start=PER_BETA_START,
