@@ -7,7 +7,7 @@ pygame.init()
 
 # Game Environment Interface for RL
 class SnakeEnv:
-    def __init__(self, screen_width=400, screen_height=400, block_size=20, starting_size=3):
+    def __init__(self, screen_width=400, screen_height=400, block_size=20, starting_size=3, headless=False):
         self.SCREEN_WIDTH = screen_width
         self.SCREEN_HEIGHT = screen_height
         self.BLOCK_SIZE = block_size
@@ -16,7 +16,10 @@ class SnakeEnv:
         self.grid_width = self.SCREEN_WIDTH // self.BLOCK_SIZE
         self.grid_height = self.SCREEN_HEIGHT // self.BLOCK_SIZE
 
-        self.window = pygame.display.set_mode((self.SCREEN_WIDTH, self.SCREEN_HEIGHT))
+        if headless:
+            self.window = pygame.Surface((self.SCREEN_WIDTH, self.SCREEN_HEIGHT))   # off-screen, no OS window
+        else:
+            self.window = pygame.display.set_mode((self.SCREEN_WIDTH, self.SCREEN_HEIGHT))
         self.font = pygame.font.SysFont('Arial', 15, bold=False)
         self.clock = pygame.time.Clock()
         H, W = self.grid_height, self.grid_width

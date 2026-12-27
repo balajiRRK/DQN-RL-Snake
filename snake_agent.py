@@ -9,6 +9,8 @@ from game_environment import SnakeEnv
 import imageio
 import matplotlib.pyplot as plt
 import time
+import os
+import shutil
 
 # Hyperparameters
 GAMMA = 0.99
@@ -463,56 +465,79 @@ def train(model_path=None):
 
         print(f"\nBest score from a single episode in training: {best_score}")
 
-def test(model_path, episodes=50, render_every=1):
-    env = SnakeEnv()
+def grab_frame(env):
+    env.window.fill('black')
+    env.draw_snake()
+    env.draw_food()
+    env.display_score()
+    return pygame.surfarray.array3d(env.window).transpose([1, 0, 2])  # (W,H,C) -> (H,W,C)
+
+
+def test(model_path, episodes=500, video_fps=15, max_steps=50000):
+    env = SnakeEnv(headless=True)
     grid_h, grid_w = env.grid_height, env.grid_width
-    n_actions = 3  # turn left, straight, turn right
-    
+    n_actions = 3
+
     policy_net = DQN(grid_h, grid_w, n_actions).to(device)
     policy_net.load_state_dict(torch.load(model_path, map_location=device))
     policy_net.eval()
 
     video_filename = 'best_snake_episode.mp4'
-    best_rendered_score = -float('inf')
+    best_score = -1
+    all_scores = []
 
     for episode in range(episodes):
         obs = env.reset()
         total_reward = 0
         done = False
-        
-        frames = []
-        render = episode % render_every == 0
- 
-        while not done:
-            check_window_events()
-            env.window.fill('black')
-            env.draw_snake()
-            env.draw_food()
-            env.display_score()
-            pygame.display.flip()
-            env.clock.tick(15)
+        steps = 0
+        steps_since_fruit = 0
+        last_size = env.snake_size
+        timed_out = False
 
-            # Choose best action without exploration
-            with torch.no_grad():
-                obs_tensor = torch.tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
-                action = policy_net(obs_tensor).argmax().item()
-            
-            obs, reward, done = env.step(action)
-            total_reward += reward
+        tmp_file = f"_tmp_episode_{episode}.mp4"
+        writer = imageio.get_writer(tmp_file, fps=video_fps, codec="libx264", quality=8)
 
-            if render:
-                frame = pygame.surfarray.array3d(env.window)
-                frame = frame.transpose([1, 0, 2]) # transpose (Width, Height, Channel) to (Height, Width, Channel)
-                frames.append(frame)
+        try:
+            while not done and steps < max_steps:
+                writer.append_data(grab_frame(env))   # stream frame to disk, nothing kept in RAM
+
+                # Choose best action without exploration
+                with torch.no_grad():
+                    obs_tensor = torch.tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
+                    action = policy_net(obs_tensor).argmax().item()
+
+                obs, reward, done = env.step(action)
+                total_reward += reward
+                steps += 1
+
+                # same loop/timeout rule as training
+                if env.snake_size > last_size:
+                    last_size = env.snake_size
+                    steps_since_fruit = 0
+                else:
+                    steps_since_fruit += 1
+                if not done and steps_since_fruit > 100 * len(env.snake_body):
+                    timed_out = True
+                    done = True
+
+            writer.append_data(grab_frame(env))       # final frame
+        finally:
+            writer.close()
 
         score = env.snake_size - env.STARTING_SIZE
-        print(f"Episode {episode}, Total reward: {round(total_reward, 2)}, Score: {score}")
+        all_scores.append(score)
+        print(f"Episode {episode}, Score: {score}, Steps: {steps}, Total reward: {round(total_reward, 2)}"
+              + (" (timed out)" if timed_out else ""))
 
-        # NOTE: only saves best score episode AMONG the (potentially) few ones recorded...
-        if render and score > best_rendered_score:
-            best_rendered_score = score
-            print(f"New best score {best_rendered_score} at episode {episode}. Saving video...")
-            save_video(video_filename, frames)
+        if score > best_score:
+            best_score = score
+            shutil.move(tmp_file, video_filename)     # overwrites the previous best
+            print(f"New best score {best_score} at episode {episode}. Saved {video_filename}")
+        else:
+            os.remove(tmp_file)
+
+    print(f"\nAvg score: {np.mean(all_scores):.2f} | Max score: {max(all_scores)} over {episodes} episodes")
 
 if __name__ == "__main__":
 
