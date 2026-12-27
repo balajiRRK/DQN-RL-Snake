@@ -472,8 +472,9 @@ def grab_frame(env):
     env.display_score()
     return pygame.surfarray.array3d(env.window).transpose([1, 0, 2])  # (W,H,C) -> (H,W,C)
 
-
 def test(model_path, episodes=500, video_fps=15, max_steps=50000):
+    start_time = time.time()
+
     env = SnakeEnv(headless=True)
     grid_h, grid_w = env.grid_height, env.grid_width
     n_actions = 3
@@ -483,61 +484,92 @@ def test(model_path, episodes=500, video_fps=15, max_steps=50000):
     policy_net.eval()
 
     video_filename = 'best_snake_episode.mp4'
-    best_score = -1
+    best_score = -float("inf")
     all_scores = []
+    total_steps = 0
+    last_log_time = time.time()
+    last_log_steps = 0
+    tmp_file = None
 
-    for episode in range(episodes):
-        obs = env.reset()
-        total_reward = 0
-        done = False
-        steps = 0
-        steps_since_fruit = 0
-        last_size = env.snake_size
-        timed_out = False
+    try:
+        for episode in range(episodes):
+            obs = env.reset()
+            total_reward = 0
+            done = False
+            steps = 0
+            steps_since_fruit = 0
+            last_size = env.snake_size
+            timed_out = False
 
-        tmp_file = f"_tmp_episode_{episode}.mp4"
-        writer = imageio.get_writer(tmp_file, fps=video_fps, codec="libx264", quality=8)
+            tmp_file = f"_tmp_episode_{episode}.mp4"
+            writer = imageio.get_writer(tmp_file, fps=video_fps, codec="libx264", quality=8)
 
-        try:
-            while not done and steps < max_steps:
-                writer.append_data(grab_frame(env))   # stream frame to disk, nothing kept in RAM
+            try:
+                while not done and steps < max_steps:
+                    writer.append_data(grab_frame(env))   # stream frame to disk, nothing kept in RAM
 
-                # Choose best action without exploration
-                with torch.no_grad():
-                    obs_tensor = torch.tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
-                    action = policy_net(obs_tensor).argmax().item()
+                    # Choose best action without exploration
+                    with torch.no_grad():
+                        obs_tensor = torch.tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
+                        action = policy_net(obs_tensor).argmax().item()
 
-                obs, reward, done = env.step(action)
-                total_reward += reward
-                steps += 1
+                    obs, reward, done = env.step(action)
+                    total_reward += reward
+                    steps += 1
+                    total_steps += 1
 
-                # same loop/timeout rule as training
-                if env.snake_size > last_size:
-                    last_size = env.snake_size
-                    steps_since_fruit = 0
-                else:
-                    steps_since_fruit += 1
-                if not done and steps_since_fruit > 100 * len(env.snake_body):
+                    # same loop/timeout rule as training
+                    if env.snake_size > last_size:
+                        last_size = env.snake_size
+                        steps_since_fruit = 0
+                    else:
+                        steps_since_fruit += 1
+                    if not done and steps_since_fruit > 100 * len(env.snake_body):
+                        timed_out = True
+                        done = True
+
+                if not done:             # stopped by max_steps safety cap
                     timed_out = True
-                    done = True
+                writer.append_data(grab_frame(env))   # final frame
+            finally:
+                writer.close()
 
-            writer.append_data(grab_frame(env))       # final frame
-        finally:
-            writer.close()
+            score = env.snake_size - env.STARTING_SIZE
+            all_scores.append(score)
 
-        score = env.snake_size - env.STARTING_SIZE
-        all_scores.append(score)
-        print(f"Episode {episode}, Score: {score}, Steps: {steps}, Total reward: {round(total_reward, 2)}"
-              + (" (timed out)" if timed_out else ""))
+            print(f"Episode {episode}, Steps: {steps}, Total reward: {round(total_reward, 2)}, Score: {score}"
+                  + (" (timed out)" if timed_out else ""))
 
-        if score > best_score:
-            best_score = score
-            shutil.move(tmp_file, video_filename)     # overwrites the previous best
-            print(f"New best score {best_score} at episode {episode}. Saved {video_filename}")
-        else:
+            if episode % LOG_INTERVAL == 0 and episode != 0:
+                recent_scores = all_scores[-LOG_INTERVAL:]
+                print(f"Average score from episodes {episode - LOG_INTERVAL}-{episode}: {np.mean(recent_scores):.2f}")
+
+                now = time.time()
+                sps = (total_steps - last_log_steps) / (now - last_log_time)
+                last_log_time, last_log_steps = now, total_steps
+                print(f"Env steps/s: {sps:.0f}")
+
+            if score > best_score:
+                best_score = score
+                print(f"New best overall score: {best_score}")
+                shutil.move(tmp_file, video_filename)     # overwrites the previous best
+                print(f"New best video score {best_score} at episode {episode}. Saved {video_filename}")
+            else:
+                os.remove(tmp_file)
+            tmp_file = None
+
+    except KeyboardInterrupt:
+        print("\nTesting interrupted by user\n")
+        if tmp_file and os.path.exists(tmp_file):
             os.remove(tmp_file)
+    finally:
+        elapsed = time.time() - start_time
+        minutes, seconds = divmod(int(elapsed), 60)
 
-    print(f"\nAvg score: {np.mean(all_scores):.2f} | Max score: {max(all_scores)} over {episodes} episodes")
+        print(f"\nTotal testing time: {minutes} minutes and {seconds} seconds")
+        if all_scores:
+            print(f"\nBest score from a single episode in testing: {best_score}")
+            print(f"Average score over {len(all_scores)} episodes: {np.mean(all_scores):.2f}")
 
 if __name__ == "__main__":
 
